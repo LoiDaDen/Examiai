@@ -140,7 +140,10 @@ jobs:
   deploy:
     name: CD - Deploy Production
     needs: publish
-    if: ${{ false }} # Keep SSH off during GHCR onboarding.
+    if: >-
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      vars.ENABLE_PRODUCTION_DEPLOY == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment: production
