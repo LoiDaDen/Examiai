@@ -11,6 +11,8 @@ if [[ "$#" -ne 1 || ! "$1" =~ ^[0-9a-f]{40}$ ]]; then
   exit 2
 fi
 EXPECTED_SHA="$1"
+REMOTE_IMAGE="ghcr.io/loidaden/examiai:$EXPECTED_SHA"
+LOCAL_IMAGE="examinai-production-app:latest"
 
 exec 9>/run/lock/examinai-production-deploy.lock
 flock -n 9 || { echo 'ERROR: Another Production deploy is running' >&2; exit 1; }
@@ -38,6 +40,16 @@ compose() {
   docker compose --env-file .env.production -f docker-compose.prod.yml "$@"
 }
 
+echo "=== PULL PRODUCTION IMAGE: $REMOTE_IMAGE ==="
+docker pull "$REMOTE_IMAGE"
+CANDIDATE_ID="$(docker image inspect --format '{{.Id}}' "$REMOTE_IMAGE")"
+REVISION="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$CANDIDATE_ID")"
+if [[ "$REVISION" != "$EXPECTED_SHA" ]]; then
+  echo 'ERROR: GHCR image revision does not match the approved commit' >&2
+  exit 1
+fi
+PUBLIC_CONFIG="$(docker image inspect --format '{{index .Config.Labels "io.examinai.public-config"}}' "$CANDIDATE_ID")"
+
 mkdir -p "$BACKUP_DIR"
 chmod 700 "$BACKUP_DIR"
 umask 077
@@ -63,9 +75,9 @@ on_error() {
   echo "ERROR: Deployment failed (exit $rc)" >&2
   if [[ "$BACKUP_READY" == 1 ]]; then
     echo 'Restoring previous Production app image...' >&2
-    if docker image tag "$ROLLBACK_IMAGE" examinai-production-app:latest; then
+    if docker image tag "$ROLLBACK_IMAGE" "$LOCAL_IMAGE"; then
       if [[ "$ROLLOUT_STARTED" == 1 ]]; then
-        compose up -d --no-deps --no-build --force-recreate app \
+        compose up -d --no-deps --no-build --pull never --force-recreate app \
           || echo 'CRITICAL: App rollback failed; manual intervention required' >&2
       fi
     else
@@ -84,13 +96,29 @@ compose config --quiet
 test -f ops/smoke-production.sh
 bash -n ops/smoke-production.sh
 
-echo '=== BUILD PRODUCTION IMAGE ==='
-compose build app
+# Compare public build settings without writing the resolved Compose config to logs.
+compose config --format json | python3 -c '
+import hashlib, json, sys
+app = json.load(sys.stdin)["services"]["app"]
+if app.get("image") != sys.argv[1] or "build" in app:
+    raise SystemExit("ERROR: Expected a prebuilt production image")
+env = app["environment"]
+pair = env["NEXT_PUBLIC_SUPABASE_URL"] + "\n" + env["NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY"]
+if hashlib.sha256(pair.encode()).hexdigest() != sys.argv[2]:
+    raise SystemExit("ERROR: Public Supabase settings differ between GHCR and production")
+' "$LOCAL_IMAGE" "$PUBLIC_CONFIG"
+
+echo "=== USE VERIFIED IMAGE: $CANDIDATE_ID ==="
+docker image tag "$CANDIDATE_ID" "$LOCAL_IMAGE"
+# Fail before recreating the app if main advanced during the pull.
+git fetch --no-tags origin main
+test "$(git rev-parse refs/remotes/origin/main)" = "$EXPECTED_SHA"
 
 echo '=== UPDATE APP ONLY (DO NOT TOUCH POSTGRES) ==='
 ROLLOUT_STARTED=1
-compose up -d --no-deps --no-build --force-recreate app
+compose up -d --no-deps --no-build --pull never --force-recreate app
 
+test "$(docker inspect "$APP_CONTAINER" --format '{{.Image}}')" = "$CANDIDATE_ID"
 echo '=== WAIT FOR HEALTH ==='
 HEALTH_OK=0
 for attempt in {1..30}; do

@@ -24,16 +24,18 @@ jobs:
 
     steps:
       - name: Checkout Source
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 10.18.3
           run_install: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: pnpm
@@ -47,21 +49,98 @@ jobs:
       - name: ESLint Check
         run: pnpm exec eslint . --max-warnings=0
 
+      - name: Setup Docker Buildx for tests
+        if: github.event_name != 'push'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
       - name: Docker Build Test
+        if: github.event_name != 'push'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile.production
+          load: true
+          tags: examinai-ci:${{ github.sha }}
+          build-args: |
+            NEXT_PUBLIC_SUPABASE_URL=https://ci-placeholder.supabase.co
+            NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=ci-placeholder-publishable-key
+          cache-from: type=gha,scope=examinai-prod
+
+      - name: Test standalone container
+        if: github.event_name != 'push'
+        run: bash ops/test-production-image.sh "examinai-ci:$GITHUB_SHA"
+
+  publish:
+    name: Build and publish production image
+    needs: validate
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/loidaden/examiai:${{ github.sha }}
+      NEXT_PUBLIC_SUPABASE_URL: ${{ vars.NEXT_PUBLIC_SUPABASE_URL }}
+      NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: ${{ vars.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate public Supabase configuration
+        id: public_config
+        shell: bash
         run: |
-          docker build \
-            --build-arg NEXT_PUBLIC_SUPABASE_URL=https://ci-placeholder.supabase.co \
-            --build-arg NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=ci-placeholder-publishable-key \
-            -t "examinai-ci:${GITHUB_SHA}" \
-            .
+          python3 - <<'PY_CHECK'
+          import hashlib, os, re
+          url = os.environ["NEXT_PUBLIC_SUPABASE_URL"]
+          key = os.environ["NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY"]
+          if not re.fullmatch(r"https://[a-zA-Z0-9.-]+/?", url) or "placeholder" in url.lower():
+              raise SystemExit("Set the real NEXT_PUBLIC_SUPABASE_URL repository variable")
+          if not re.fullmatch(r"sb_publishable_[a-zA-Z0-9_-]+", key) or "placeholder" in key.lower():
+              raise SystemExit("Use a public sb_publishable_ key, never a server key")
+          fingerprint = hashlib.sha256((url + "\n" + key).encode()).hexdigest()
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print("fingerprint=" + fingerprint, file=out)
+          PY_CHECK
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build release image once
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile.production
+          platforms: linux/amd64
+          load: true
+          tags: ${{ env.IMAGE }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            io.examinai.public-config=${{ steps.public_config.outputs.fingerprint }}
+          build-args: |
+            NEXT_PUBLIC_SUPABASE_URL=${{ env.NEXT_PUBLIC_SUPABASE_URL }}
+            NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=${{ env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY }}
+          cache-from: type=gha,scope=examinai-prod
+          cache-to: type=gha,scope=examinai-prod,mode=max,ignore-error=true
+
+      - name: Test release container before push
+        run: bash ops/test-production-image.sh "$IMAGE"
+
+      - name: Sign in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish tested image
+        run: docker push "$IMAGE"
 
   deploy:
     name: CD - Deploy Production
-    needs: validate
-    if: >-
-      github.event_name == 'push' &&
-      github.ref == 'refs/heads/main' &&
-      vars.ENABLE_PRODUCTION_DEPLOY == 'true'
+    needs: publish
+    if: ${{ false }} # Keep SSH off during GHCR onboarding.
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment: production
